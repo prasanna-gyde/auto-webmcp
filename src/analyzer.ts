@@ -271,6 +271,7 @@ const READONLY_BUTTON_PATTERNS = /^(search|find|look|filter|browse|view|show|che
 const DESTRUCTIVE_BUTTON_PATTERNS = /^(delete|remove|cancel|terminate|destroy|purge|revoke|unsubscribe|deactivate)\b/i;
 const DESTRUCTIVE_URL_PATTERNS = /\/(delete|remove|cancel|destroy)\b/i;
 const CONSEQUENTIAL_BUTTON_PATTERNS = /^(pay|buy|purchase|place\s+(an\s+)?order|check\s?out|complete\s+(order|purchase|payment)|confirm\s+(order|purchase|payment|booking)|book|reserve|transfer|send\s+money|donate|withdraw)\b/i;
+const UNTRUSTED_CONTENT_PATTERNS = /\b(comment|comments|review|reviews|reply|replies|feedback|forum|discussion|testimonial|ticket|issue|post\s+comment|post\s+reply|leave\s+a\s+review|add\s+comment)\b/i;
 const PAYMENT_FIELD_SELECTOR = 'input[autocomplete^="cc-"], input[autocomplete*=" cc-"]';
 
 /** Consequential: destructive, payment-like button text, or card fields present. */
@@ -278,6 +279,24 @@ function isConsequential(submitText: string, destructive: boolean, root: ParentN
   if (destructive) return true;
   if (submitText && CONSEQUENTIAL_BUTTON_PATTERNS.test(submitText.trim())) return true;
   return !!root?.querySelector(PAYMENT_FIELD_SELECTOR);
+}
+
+/** Untrusted content: UGC forms (comments, reviews, replies, forum posts, tickets). */
+function hasUntrustedContentSignals(submitText: string, actionUrl: string, root: ParentNode | null): boolean {
+  if (submitText && UNTRUSTED_CONTENT_PATTERNS.test(submitText)) return true;
+  if (actionUrl && UNTRUSTED_CONTENT_PATTERNS.test(actionUrl)) return true;
+  if (!root) return false;
+  const textareas = root.querySelectorAll('textarea, [contenteditable="true"], [role="textbox"]');
+  for (const el of Array.from(textareas)) {
+    const signals = [
+      el.getAttribute('name'),
+      el.id,
+      el.getAttribute('placeholder'),
+      el.getAttribute('aria-label'),
+    ].filter(Boolean).join(' ');
+    if (signals && UNTRUSTED_CONTENT_PATTERNS.test(signals)) return true;
+  }
+  return false;
 }
 
 function inferAnnotations(form: HTMLFormElement): ToolAnnotations {
@@ -301,18 +320,21 @@ function inferAnnotations(form: HTMLFormElement): ToolAnnotations {
   if (form.dataset['webmcpConsequential'] !== undefined) {
     annotations.consequentialHint = form.dataset['webmcpConsequential'] !== 'false';
   }
+  if (form.dataset['webmcpUntrusted'] !== undefined) {
+    annotations.untrustedContentHint = form.dataset['webmcpUntrusted'] !== 'false';
+  }
+
+  const submitText = getSubmitButtonText(form);
 
   // readOnlyHint: GET method or common read-action button text
   if (annotations.readOnlyHint === undefined) {
     const isGet = form.method.toLowerCase() === 'get';
-    const submitText = getSubmitButtonText(form);
     const isReadLabel = submitText ? READONLY_BUTTON_PATTERNS.test(submitText.trim()) : false;
     if ((isGet || isReadLabel) && !hasPaymentFields) annotations.readOnlyHint = true;
   }
 
   // destructiveHint: common delete/cancel button text or URL path
   if (annotations.destructiveHint === undefined) {
-    const submitText = getSubmitButtonText(form);
     const isDestructiveLabel = submitText ? DESTRUCTIVE_BUTTON_PATTERNS.test(submitText.trim()) : false;
     const isDestructiveUrl = form.action ? DESTRUCTIVE_URL_PATTERNS.test(form.action) : false;
     if (isDestructiveLabel || isDestructiveUrl) annotations.destructiveHint = true;
@@ -320,8 +342,15 @@ function inferAnnotations(form: HTMLFormElement): ToolAnnotations {
 
   // consequentialHint: lets the browser or agent require confirmation before high-stakes actions
   if (annotations.consequentialHint === undefined && annotations.readOnlyHint !== true) {
-    if (isConsequential(getSubmitButtonText(form), annotations.destructiveHint === true, form)) {
+    if (isConsequential(submitText, annotations.destructiveHint === true, form)) {
       annotations.consequentialHint = true;
+    }
+  }
+
+  // untrustedContentHint: flags tools handling external or user-generated content
+  if (annotations.untrustedContentHint === undefined) {
+    if (hasUntrustedContentSignals(submitText, form.action || '', form)) {
+      annotations.untrustedContentHint = true;
     }
   }
 
@@ -341,6 +370,8 @@ function inferAnnotations(form: HTMLFormElement): ToolAnnotations {
   const hasNonDefault =
     annotations.readOnlyHint === true ||
     annotations.consequentialHint === true ||
+    annotations.untrustedContentHint === true ||
+    form.dataset['webmcpUntrusted'] !== undefined ||
     annotations.destructiveHint === true ||
     annotations.idempotentHint === true ||
     annotations.openWorldHint === false;
@@ -949,13 +980,30 @@ export function analyzeOrphanInputGroup(
   const name = inferOrphanToolName(container, submitBtn);
   const ctx: SchemaBuildContext = { packs, policy: createPolicy() };
   const { schema: inputSchema, fieldElements } = buildSchemaFromInputs(inputs, ctx);
-  const annotations = inferOrphanAnnotations(submitBtn);
+  const annotations = inferOrphanAnnotations(container, submitBtn);
   applySensitiveAnnotations(annotations, ctx.policy);
   const description = withRequiresUser(inferOrphanToolDescription(container), ctx.policy);
-  return { name, description, inputSchema, annotations, fieldElements, sensitive: ctx.policy };
+  const title = inferOrphanToolTitle(container, submitBtn);
+  return { name, ...(title && { title }), description, inputSchema, annotations, fieldElements, sensitive: ctx.policy };
+}
+
+function inferOrphanToolTitle(
+  container: Element,
+  submitBtn: HTMLButtonElement | HTMLInputElement | null,
+): string {
+  const submitText =
+    submitBtn instanceof HTMLInputElement
+      ? submitBtn.value.trim()
+      : (submitBtn?.textContent?.trim() ?? '');
+  const raw =
+    (container instanceof HTMLElement ? container.dataset['webmcpToolTitle'] : '') ||
+    getNearestHeadingTextFrom(container) ||
+    submitText;
+  return raw.replace(/\s+/g, ' ').trim().slice(0, 60);
 }
 
 function inferOrphanAnnotations(
+  container: Element,
   submitBtn: HTMLButtonElement | HTMLInputElement | null,
 ): ToolAnnotations {
   const annotations: ToolAnnotations = {};
@@ -964,6 +1012,9 @@ function inferOrphanAnnotations(
       ? submitBtn.value.trim()
       : (submitBtn?.textContent?.trim() ?? '');
 
+  if (container instanceof HTMLElement && container.dataset['webmcpUntrusted'] !== undefined) {
+    annotations.untrustedContentHint = container.dataset['webmcpUntrusted'] !== 'false';
+  }
   if (READONLY_BUTTON_PATTERNS.test(submitText)) {
     annotations.readOnlyHint = true;
     annotations.idempotentHint = true;
@@ -971,8 +1022,11 @@ function inferOrphanAnnotations(
   if (DESTRUCTIVE_BUTTON_PATTERNS.test(submitText)) {
     annotations.destructiveHint = true;
   }
-  if (annotations.readOnlyHint !== true && isConsequential(submitText, annotations.destructiveHint === true, null)) {
+  if (annotations.readOnlyHint !== true && isConsequential(submitText, annotations.destructiveHint === true, container)) {
     annotations.consequentialHint = true;
+  }
+  if (annotations.untrustedContentHint === undefined && hasUntrustedContentSignals(submitText, '', container)) {
+    annotations.untrustedContentHint = true;
   }
   if (annotations.readOnlyHint !== true) {
     annotations.openWorldHint = true;
@@ -981,6 +1035,7 @@ function inferOrphanAnnotations(
   const hasNonDefault =
     annotations.readOnlyHint === true ||
     annotations.consequentialHint === true ||
+    annotations.untrustedContentHint === true ||
     annotations.destructiveHint === true ||
     annotations.idempotentHint === true ||
     annotations.openWorldHint === false;

@@ -4,7 +4,7 @@
 
 import { ResolvedConfig } from './config.js';
 import { debugLog } from './log.js';
-import { getActivePacks } from './sensitive.js';
+import { getActivePacks, sanitizeValues } from './sensitive.js';
 import { analyzeForm, analyzeOrphanInputGroup, ToolAnnotations } from './analyzer.js';
 import {
   registerFormTool,
@@ -14,9 +14,18 @@ import {
   getRegisteredToolName,
   registerToolDefinition,
   unregisterToolDefinition,
+  waitForToolsUntil,
+  dispatchModelContextEvent,
   WebMCPTool,
 } from './registry.js';
-import { buildExecuteHandler, fillElement, fillComboboxButton, fillLookupInput } from './interceptor.js';
+import {
+  buildExecuteHandler,
+  attachDeclarativeAugmentation,
+  fillElement,
+  fillComboboxButton,
+  fillLookupInput,
+  StructuredExecuteData,
+} from './interceptor.js';
 import { ARIA_ROLES_TO_SCAN, JsonSchema } from './schema.js';
 
 // ---------------------------------------------------------------------------
@@ -91,7 +100,20 @@ async function registerForm(form: HTMLFormElement, config: ResolvedConfig): Prom
     if (previousName) {
       await unregisterFormTool(form);
     }
-    if (config.debug) {
+    if (config.declarativeMode === 'augment') {
+      const metadata = analyzeForm(form, undefined, getActivePacks(config.packs));
+      attachDeclarativeAugmentation(form, metadata);
+      if (config.debug) {
+        warnFormCompliance(form, metadata.name, metadata.annotations);
+        if (metadata.sensitive && metadata.sensitive.blocked.length > 0) {
+          const labels = metadata.sensitive.blocked.map((b) => b.label).join(', ');
+          console.warn(
+            `[auto-webmcp] Native declarative form "${metadata.name}" contains sensitive fields (${labels}). Chrome's declarative engine does not auto-exclude them; consider Permissions-Policy: tools=() or removing toolname.`,
+          );
+        }
+        debugLog(`[auto-webmcp] Augmented native declarative form: ${metadata.name}`);
+      }
+    } else if (config.debug) {
       const mode = config.declarativeMode;
       debugLog(`[auto-webmcp] Skipping imperative registration for native declarative form (mode=${mode})`);
     }
@@ -120,6 +142,7 @@ async function registerForm(form: HTMLFormElement, config: ResolvedConfig): Prom
 
   if (config.debug) {
     warnToolQuality(metadata.name, metadata.description, metadata.inputSchema);
+    warnFormCompliance(form, metadata.name, metadata.annotations);
   }
 
   const execute = buildExecuteHandler(form, config, metadata.name, metadata);
@@ -352,8 +375,14 @@ function startObserver(config: ResolvedConfig): void {
 // ---------------------------------------------------------------------------
 
 function listenForRouteChanges(config: ResolvedConfig): void {
+  const rescan = (): void => {
+    const p = scanForms(config);
+    waitForToolsUntil(p);
+    void p;
+  };
+
   // Hash changes
-  window.addEventListener('hashchange', () => scanForms(config));
+  window.addEventListener('hashchange', rescan);
 
   // History API (pushState / replaceState)
   const original = {
@@ -363,15 +392,15 @@ function listenForRouteChanges(config: ResolvedConfig): void {
 
   history.pushState = function (...args) {
     original.pushState(...args);
-    scanForms(config);
+    rescan();
   };
 
   history.replaceState = function (...args) {
     original.replaceState(...args);
-    scanForms(config);
+    rescan();
   };
 
-  window.addEventListener('popstate', () => scanForms(config));
+  window.addEventListener('popstate', rescan);
 }
 
 // ---------------------------------------------------------------------------
@@ -690,16 +719,57 @@ async function scanOrphanInputs(config: ResolvedConfig): Promise<void> {
     }
 
     const toolName = metadata.name;
+    const exposedKeys = new Set(Object.keys(schemaProps));
+    const blockedLabels = metadata.sensitive?.blocked.map((b) => b.label) ?? [];
+    const buildOrphanResult = (
+      summary: string,
+      status: StructuredExecuteData['status'],
+      filled: Record<string, unknown>,
+      skipped: string[] = [],
+    ): { content: Array<{ type: 'text'; text: string }> } => {
+      const sanitized = sanitizeValues(filled, exposedKeys, metadata.sensitive);
+      const structured: StructuredExecuteData = {
+        status,
+        filled_fields: sanitized,
+        skipped_fields: skipped,
+        missing_required: [],
+        warnings: skipped.map((field) => ({
+          field,
+          type: 'not_filled' as const,
+          message: `"${field}" could not be filled (no matching option)`,
+        })),
+        ...(blockedLabels.length > 0 && { requires_user: blockedLabels }),
+      };
+      return {
+        content: [
+          { type: 'text', text: summary },
+          { type: 'text', text: JSON.stringify(structured) },
+        ],
+      };
+    };
+
     const execute = async (
       params: Record<string, unknown>,
-      _options?: unknown,
+      options?: unknown,
     ): Promise<{ content: Array<{ type: 'text'; text: string }> }> => {
+      const execOptions = (options ?? undefined) as { signal?: AbortSignal } | undefined;
+      const signal = execOptions?.signal instanceof AbortSignal ? execOptions.signal : undefined;
+      if (signal?.aborted) {
+        dispatchModelContextEvent('toolcancel', toolName);
+        return buildOrphanResult(`Cancelled "${toolName}": aborted by the agent.`, 'cancelled', {});
+      }
+
       debugLog(`[auto-webmcp] orphan execute: tool="${toolName}" params=`, params);
       debugLog(`[auto-webmcp] orphan execute: inputPairs=`, inputPairs.map(p => p.key));
 
       const notFilled: string[] = [];
+      const filledValues: Record<string, unknown> = {};
 
       for (const { key, el } of inputPairs) {
+        if (signal?.aborted) {
+          dispatchModelContextEvent('toolcancel', toolName);
+          return buildOrphanResult(`Cancelled "${toolName}": aborted by the agent.`, 'cancelled', filledValues, notFilled);
+        }
         if (params[key] !== undefined) {
           debugLog(`[auto-webmcp] orphan execute: filling key="${key}" value=`, params[key], 'element=', el);
           // input[role="combobox"] with autocomplete (Salesforce lookup fields): type to search,
@@ -711,20 +781,23 @@ async function scanOrphanInputs(config: ResolvedConfig): Promise<void> {
           ) {
             const filled = await fillLookupInput(el, params[key]);
             if (!filled) notFilled.push(key);
+            else filledValues[key] = params[key];
           // button[role="combobox"] (Salesforce Lightning Stage, Atlaskit) requires async fill:
           // click to open listbox, wait for options to render, click the matching option.
           } else if (el.getAttribute('role') === 'combobox' && el.tagName.toLowerCase() === 'button') {
             const filled = await fillComboboxButton(el, params[key]);
             if (!filled) notFilled.push(key);
+            else filledValues[key] = params[key];
           } else {
             fillElement(el, params[key]);
+            filledValues[key] = params[key];
           }
           debugLog(`[auto-webmcp] orphan execute: after fill, element value=`, (el as HTMLInputElement).value);
         } else {
           debugLog(`[auto-webmcp] orphan execute: key="${key}" not in params, skipping`);
         }
       }
-      window.dispatchEvent(new CustomEvent('toolactivated', { detail: { toolName } }));
+      dispatchModelContextEvent('toolactivated', toolName);
 
       const shouldAutoSubmit =
         config.autoSubmit ||
@@ -741,7 +814,7 @@ async function scanOrphanInputs(config: ResolvedConfig): Promise<void> {
           ? `Fields partially filled.${issueText} Review in browser, then click Save.`
           : 'Fields filled. Ready to submit.';
         debugLog(`[auto-webmcp] orphan execute: autoSubmit=false, returning without clicking submit`);
-        return { content: [{ type: 'text', text: readyText }] };
+        return buildOrphanResult(readyText, 'awaiting_user_action', filledValues, notFilled);
       }
 
       // Find the enabled submit button to click.
@@ -795,12 +868,27 @@ async function scanOrphanInputs(config: ResolvedConfig): Promise<void> {
 
       if (!btn) {
         console.warn(`[auto-webmcp] orphan execute: submit button still disabled after 2s`);
-        return { content: [{ type: 'text', text: 'Fields filled but the submit button is still disabled. The page may require additional input before submitting.' }] };
+        return buildOrphanResult(
+          'Fields filled but the submit button is still disabled. The page may require additional input before submitting.',
+          'blocked_invalid',
+          filledValues,
+          notFilled,
+        );
+      }
+
+      if (signal?.aborted) {
+        dispatchModelContextEvent('toolcancel', toolName);
+        return buildOrphanResult(`Cancelled "${toolName}": aborted by the agent.`, 'cancelled', filledValues, notFilled);
       }
 
       debugLog(`[auto-webmcp] orphan execute: clicking submit button "${(btn as HTMLElement).textContent?.trim()}"`);
       (btn as HTMLElement).click();
-      return { content: [{ type: 'text', text: 'Fields filled and form submitted.' }] };
+      return buildOrphanResult(
+        'Fields filled and form submitted.',
+        notFilled.length > 0 ? 'partial' : 'success',
+        filledValues,
+        notFilled,
+      );
     };
 
     try {
@@ -810,6 +898,7 @@ async function scanOrphanInputs(config: ResolvedConfig): Promise<void> {
         inputSchema: metadata.inputSchema,
         execute,
       };
+      if (metadata.title) toolDef.title = metadata.title;
       if (metadata.annotations && Object.keys(metadata.annotations).length > 0) {
         toolDef.annotations = metadata.annotations;
       }
@@ -864,22 +953,46 @@ function warnToolQuality(name: string, description: string, schema?: JsonSchema)
   }
 }
 
-export async function startDiscovery(config: ResolvedConfig): Promise<void> {
-  if (document.readyState === 'loading') {
-    await new Promise<void>((resolve) =>
-      document.addEventListener('DOMContentLoaded', () => resolve(), { once: true }),
+function warnFormCompliance(
+  form: HTMLFormElement,
+  toolName: string,
+  annotations?: ToolAnnotations,
+): void {
+  if (form.querySelector('[toolparamtitle]')) {
+    console.warn(
+      `[auto-webmcp] Form "${toolName}" uses deprecated "toolparamtitle" (removed in Chrome 148). Use <label> or data-webmcp-title instead.`,
     );
   }
+  const hasAutoSubmit =
+    form.hasAttribute('toolautosubmit') || form.dataset['webmcpAutosubmit'] !== undefined;
+  if (hasAutoSubmit && annotations?.consequentialHint === true) {
+    console.warn(
+      `[auto-webmcp] Form "${toolName}" has toolautosubmit on a consequential action. Per Chrome WebMCP best practices, omit toolautosubmit so the user can review before submitting.`,
+    );
+  }
+}
 
-  registeredFormCount = 0;
-  registeredOrphanToolNames.clear();
-  startObserver(config);
-  listenForRouteChanges(config);
-  await scanForms(config);
+export async function startDiscovery(config: ResolvedConfig): Promise<void> {
+  const discoveryPromise = (async () => {
+    if (document.readyState === 'loading') {
+      await new Promise<void>((resolve) =>
+        document.addEventListener('DOMContentLoaded', () => resolve(), { once: true }),
+      );
+    }
 
-  // Always scan for orphan inputs (inputs outside <form> elements) in addition to form-based tools.
-  // Many modern SPAs (GitHub issues, Twitter compose, LinkedIn) render inputs without a <form> wrapper.
-  await scanOrphanInputs(config);
+    registeredFormCount = 0;
+    registeredOrphanToolNames.clear();
+    startObserver(config);
+    listenForRouteChanges(config);
+    await scanForms(config);
+
+    // Always scan for orphan inputs (inputs outside <form> elements) in addition to form-based tools.
+    // Many modern SPAs (GitHub issues, Twitter compose, LinkedIn) render inputs without a <form> wrapper.
+    await scanOrphanInputs(config);
+  })();
+
+  waitForToolsUntil(discoveryPromise);
+  await discoveryPromise;
 }
 
 export function stopDiscovery(): void {

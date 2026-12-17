@@ -19,7 +19,8 @@ export interface AutoWebMCPConfig {
     /**
      * How to handle forms that already use native declarative WebMCP attributes.
      * - skip: do not imperatively register forms with toolname
-     * - augment: reserved for future metadata-only enhancement (currently behaves like skip)
+     * - augment: keep native declarative registration, attach SubmitEvent.agentInvoked +
+     *   respondWith() sanitization/redaction and emit compliance warnings in debug mode
      * - force: always register imperatively even when toolname exists
      * Default: skip
      */

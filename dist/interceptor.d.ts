@@ -57,6 +57,14 @@ export interface StructuredExecuteData {
  *  3. Resolves with structured form data once submitted
  */
 export declare function buildExecuteHandler(form: HTMLFormElement, config: ResolvedConfig, toolName: string, metadata?: ToolMetadata): (params: Record<string, unknown>, options?: unknown) => Promise<ExecuteResult>;
+/**
+ * Attach SubmitEvent.agentInvoked + respondWith() augmentation to a native
+ * declarative WebMCP form (used when declarativeMode === 'augment').
+ * Ensures sensitive/hidden values are stripped or redacted before returning
+ * structured results to the browser agent, without overriding site handlers
+ * that already call e.preventDefault().
+ */
+export declare function attachDeclarativeAugmentation(form: HTMLFormElement, metadata: ToolMetadata): void;
 export declare function fillElement(el: HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement | Element, value: unknown): void;
 /**
  * Fill a lookup/typeahead input (e.g. Salesforce Account Name): type the search

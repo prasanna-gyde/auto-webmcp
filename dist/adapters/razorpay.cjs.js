@@ -26,26 +26,55 @@ __export(razorpay_exports, {
 module.exports = __toCommonJS(razorpay_exports);
 
 // src/registry.ts
-function getModelContext() {
-  if (typeof document !== "undefined" && document.modelContext)
-    return document.modelContext;
-  if (typeof navigator !== "undefined" && navigator.modelContext)
-    return navigator.modelContext;
+function resolveBackend() {
+  if (typeof window !== "undefined" && window.toolManager) {
+    return { ctx: window.toolManager, kind: "toolManager" };
+  }
+  if (typeof document !== "undefined" && document.modelContext) {
+    return { ctx: document.modelContext, kind: "modelContext" };
+  }
+  if (typeof navigator !== "undefined" && navigator.modelContext) {
+    return { ctx: navigator.modelContext, kind: "modelContext" };
+  }
   return null;
 }
+function getModelContext() {
+  return resolveBackend()?.ctx ?? null;
+}
+function toToolManagerPayload(toolDef) {
+  const naturalLanguageProperties = {
+    description: toolDef.description,
+    inputSchema: toolDef.inputSchema
+  };
+  if (toolDef.outputSchema)
+    naturalLanguageProperties.outputSchema = toolDef.outputSchema;
+  if (toolDef.annotations && Object.keys(toolDef.annotations).length > 0) {
+    naturalLanguageProperties.annotations = toolDef.annotations;
+  }
+  const payload = {
+    name: toolDef.name,
+    naturalLanguageProperties,
+    execute: toolDef.execute
+  };
+  if (toolDef.title)
+    payload.title = toolDef.title;
+  return payload;
+}
 async function registerToolDefinition(toolDef, debug = false) {
-  const ctx = getModelContext();
-  if (!ctx)
+  const backend = resolveBackend();
+  if (!backend)
     return null;
+  const { ctx, kind } = backend;
+  const payload = kind === "toolManager" ? toToolManagerPayload(toolDef) : toolDef;
   const controller = new AbortController();
   try {
-    await ctx.registerTool(toolDef, { signal: controller.signal });
+    await ctx.registerTool(payload, { signal: controller.signal });
     return controller;
   } catch (err) {
     if (isDuplicateNameError(err) && typeof ctx.unregisterTool === "function") {
       try {
         await ctx.unregisterTool(toolDef.name);
-        await ctx.registerTool(toolDef, { signal: controller.signal });
+        await ctx.registerTool(payload, { signal: controller.signal });
         return controller;
       } catch (retryErr) {
         err = retryErr;

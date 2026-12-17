@@ -1787,3 +1787,268 @@ test.describe('UK pack', () => {
     expect(ids).toEqual(['sg', 'gb']);
   });
 });
+
+test.describe('Chrome WebMCP late-2026 spec alignment', () => {
+  test('registers via window.toolManager with naturalLanguageProperties and outputSchema', async ({ page }) => {
+    await page.addInitScript(() => {
+      const registered: Array<Record<string, unknown>> = [];
+      (window as unknown as Record<string, unknown>)['__toolManagerTools'] = registered;
+      (window as unknown as Record<string, unknown>)['__AUTO_WEBMCP_NO_AUTOINIT'] = true;
+      (window as unknown as Record<string, unknown>)['toolManager'] = {
+        registerTool(tool: Record<string, unknown>, options?: { signal?: AbortSignal }) {
+          registered.push(tool);
+          options?.signal?.addEventListener('abort', () => {
+            const idx = registered.indexOf(tool);
+            if (idx >= 0) registered.splice(idx, 1);
+          });
+        },
+      };
+    });
+    await page.goto('/tests/fixtures/search.html');
+    const result = await page.evaluate(async () => {
+      const mod = await import('/dist/auto-webmcp.esm.js');
+      const handle = await mod.autoWebMCP();
+      const before = ((window as unknown as Record<string, unknown>)['__toolManagerTools'] as Array<Record<string, unknown>>).map((t) => ({
+        name: t['name'],
+        hasNlp: !!t['naturalLanguageProperties'],
+        nlp: t['naturalLanguageProperties'],
+        hasFlatDescription: 'description' in t,
+      }));
+      await handle.destroy();
+      const afterCount = ((window as unknown as Record<string, unknown>)['__toolManagerTools'] as Array<unknown>).length;
+      return { isSupported: handle.isSupported, before, afterCount };
+    });
+
+    expect(result.isSupported).toBe(true);
+    expect(result.before).toHaveLength(1);
+    expect(result.before[0]!.hasNlp).toBe(true);
+    expect(result.before[0]!.hasFlatDescription).toBe(false);
+    const nlp = result.before[0]!.nlp as Record<string, unknown>;
+    expect(typeof nlp['description']).toBe('string');
+    expect(nlp['inputSchema']).toBeTruthy();
+    expect(nlp['outputSchema']).toBeTruthy();
+    expect(result.afterCount).toBe(0);
+  });
+
+  test('calls waitForToolsUntil on initial discovery and SPA route changes', async ({ page }) => {
+    await page.addInitScript(() => {
+      const waitCalls: number[] = [];
+      (window as unknown as Record<string, unknown>)['__waitCalls'] = waitCalls;
+      (window as unknown as Record<string, unknown>)['__AUTO_WEBMCP_NO_AUTOINIT'] = true;
+      const ctx = {
+        registerTool() {},
+        waitForToolsUntil(promise: Promise<unknown>) {
+          waitCalls.push(1);
+          void promise.then(() => waitCalls.push(2));
+        },
+      };
+      Object.defineProperty(document, 'modelContext', { value: ctx, configurable: true });
+    });
+    await page.goto('/tests/fixtures/search.html');
+    const counts = await page.evaluate(async () => {
+      const mod = await import('/dist/auto-webmcp.esm.js');
+      await mod.autoWebMCP();
+      const afterInit = ((window as unknown as Record<string, unknown>)['__waitCalls'] as number[]).filter((x) => x === 1).length;
+      history.pushState({}, '', '/tests/fixtures/search.html?step=2');
+      await new Promise((r) => setTimeout(r, 50));
+      const afterNav = ((window as unknown as Record<string, unknown>)['__waitCalls'] as number[]).filter((x) => x === 1).length;
+      return { afterInit, afterNav };
+    });
+
+    expect(counts.afterInit).toBeGreaterThanOrEqual(1);
+    expect(counts.afterNav).toBeGreaterThan(counts.afterInit);
+  });
+
+  test('dispatches toolactivated and toolcancel on document.modelContext EventTarget and window', async ({ page }) => {
+    await page.addInitScript(() => {
+      const tools: Array<Record<string, unknown>> = [];
+      (window as unknown as Record<string, unknown>)['__registeredTools'] = tools;
+      (window as unknown as Record<string, unknown>)['__AUTO_WEBMCP_NO_AUTOINIT'] = true;
+      const target = new EventTarget();
+      const ctx = Object.assign(target, {
+        registerTool(tool: Record<string, unknown>) {
+          tools.push(tool);
+        },
+      });
+      Object.defineProperty(document, 'modelContext', { value: ctx, configurable: true });
+    });
+    await page.goto('/tests/fixtures/search.html');
+    const events = await page.evaluate(async () => {
+      const ctx = (document as unknown as { modelContext: EventTarget }).modelContext;
+      const ctxEvents: Array<{ type: string; toolName: string; detailName: string }> = [];
+      const winEvents: string[] = [];
+      for (const type of ['toolactivated', 'toolcancel'] as const) {
+        ctx.addEventListener(type, (e) => {
+          const ev = e as CustomEvent<{ toolName: string }> & { toolName?: string };
+          ctxEvents.push({ type, toolName: ev.toolName ?? '', detailName: ev.detail?.toolName ?? '' });
+        });
+        window.addEventListener(type, () => winEvents.push(type));
+      }
+      const mod = await import('/dist/auto-webmcp.esm.js');
+      await mod.autoWebMCP({ execution: { timeoutMs: 300 } });
+      const tool = ((window as unknown as Record<string, unknown>)['__registeredTools'] as Array<{
+        name: string;
+        execute: (p: Record<string, unknown>, opts?: { signal?: AbortSignal }) => Promise<unknown>;
+      }>)[0]!;
+      const ac = new AbortController();
+      const p = tool.execute({ origin: 'BLR' }, { signal: ac.signal });
+      ac.abort();
+      await p;
+      return { ctxEvents, winEvents, toolName: tool.name };
+    });
+
+    expect(events.ctxEvents.map((e) => e.type)).toEqual(['toolactivated', 'toolcancel']);
+    expect(events.ctxEvents[0]!.toolName).toBe(events.toolName);
+    expect(events.ctxEvents[0]!.detailName).toBe(events.toolName);
+    expect(events.winEvents).toEqual(['toolactivated', 'toolcancel']);
+  });
+
+  test('infers untrustedContentHint for UGC forms and honours data-webmcp-untrusted override', async ({ page }) => {
+    await page.addInitScript(MOCK_WEBMCP);
+    await page.addInitScript(() => {
+      (window as unknown as Record<string, unknown>)['__AUTO_WEBMCP_NO_AUTOINIT'] = true;
+    });
+    await page.goto('/tests/fixtures/annotations-form.html');
+    const hints = await page.evaluate(async () => {
+      const reviewForm = document.createElement('form');
+      reviewForm.setAttribute('data-webmcp-name', 'post_review');
+      reviewForm.method = 'POST';
+      reviewForm.innerHTML = '<textarea name="review_body" placeholder="Write a review"></textarea><button type="submit">Post Review</button>';
+      document.body.appendChild(reviewForm);
+
+      const overrideFalseForm = document.createElement('form');
+      overrideFalseForm.setAttribute('data-webmcp-name', 'trusted_review');
+      overrideFalseForm.setAttribute('data-webmcp-untrusted', 'false');
+      overrideFalseForm.method = 'POST';
+      overrideFalseForm.innerHTML = '<textarea name="comment"></textarea><button type="submit">Post Comment</button>';
+      document.body.appendChild(overrideFalseForm);
+
+      const mod = await import('/dist/auto-webmcp.esm.js');
+      await mod.autoWebMCP();
+      const tools = (window as unknown as Record<string, unknown>)['__registeredTools'] as Array<{
+        name: string;
+        annotations?: Record<string, unknown>;
+      }>;
+      const getHint = (name: string) => tools.find((t) => t.name === name)?.annotations?.['untrustedContentHint'];
+      return {
+        review: getHint('post_review'),
+        overrideFalse: getHint('trusted_review'),
+        profile: getHint('update_profile'),
+      };
+    });
+
+    expect(hints.review).toBe(true);
+    expect(hints.overrideFalse).toBe(false);
+    expect(hints.profile).toBeUndefined();
+  });
+
+  test('declarativeMode augment sanitizes SubmitEvent.respondWith and emits compliance warnings', async ({ page }) => {
+    const warnings: string[] = [];
+    page.on('console', (msg) => {
+      if (msg.type() === 'warning') warnings.push(msg.text());
+    });
+    await page.addInitScript(MOCK_WEBMCP);
+    await page.addInitScript(() => {
+      (window as unknown as Record<string, unknown>)['__AUTO_WEBMCP_NO_AUTOINIT'] = true;
+    });
+    await page.goto('/tests/fixtures/search.html');
+
+    const result = await page.evaluate(async () => {
+      const form = document.createElement('form');
+      form.setAttribute('toolname', 'native_checkout');
+      form.setAttribute('tooldescription', 'Native checkout form');
+      form.setAttribute('toolautosubmit', '');
+      form.innerHTML = `
+        <input type="hidden" name="csrf" value="secret_token">
+        <input type="text" name="email" value="a@b.com" toolparamtitle="Deprecated Title">
+        <input type="text" name="card_number" autocomplete="cc-number" value="4111111111111111">
+        <button type="submit">Pay Now</button>
+      `;
+      document.body.appendChild(form);
+
+      const mod = await import('/dist/auto-webmcp.esm.js');
+      await mod.autoWebMCP({ declarativeMode: 'augment', debug: true });
+
+      const tools = (window as unknown as Record<string, unknown>)['__registeredTools'] as Array<{ name: string }>;
+      const imperativelyRegistered = tools.some((t) => t.name === 'native_checkout');
+
+      let responded: unknown = null;
+      const ev = new Event('submit', { bubbles: true, cancelable: true }) as SubmitEvent;
+      Object.defineProperty(ev, 'agentInvoked', { value: true });
+      Object.defineProperty(ev, 'respondWith', {
+        value: (p: Promise<unknown>) => {
+          responded = p;
+        },
+      });
+      form.dispatchEvent(ev);
+      const payload = responded ? await (responded as Promise<{ content: Array<{ text: string }> }>) : null;
+      return { imperativelyRegistered, payload };
+    });
+
+    expect(result.imperativelyRegistered).toBe(false);
+    expect(result.payload).toBeTruthy();
+    const structured = JSON.parse(result.payload!.content[1]!.text);
+    expect(structured.filled_fields).toEqual({ email: 'a@b.com' });
+    expect(structured.filled_fields.csrf).toBeUndefined();
+    expect(structured.filled_fields.card_number).toBeUndefined();
+    expect(structured.requires_user).toContain('Card Number');
+    expect(warnings.some((w) => w.includes('toolparamtitle'))).toBe(true);
+    expect(warnings.some((w) => w.includes('toolautosubmit'))).toBe(true);
+    expect(warnings.some((w) => w.includes('sensitive fields'))).toBe(true);
+  });
+
+  test('orphan tool honours AbortSignal cancellation and returns structured result', async ({ page }) => {
+    await page.addInitScript(MOCK_WEBMCP_WITH_EXECUTE);
+    await page.addInitScript(() => {
+      (window as unknown as Record<string, unknown>)['__AUTO_WEBMCP_NO_AUTOINIT'] = true;
+    });
+    await page.goto('/tests/fixtures/search.html');
+
+    const res = await page.evaluate(async () => {
+      // Remove existing form so only the orphan group exists
+      document.querySelectorAll('form').forEach((f) => f.remove());
+      const box = document.createElement('div');
+      box.innerHTML = `
+        <h2>Quick Subscribe</h2>
+        <input type="email" name="subscriber_email" placeholder="you@example.com">
+        <button type="button">Subscribe</button>
+      `;
+      document.body.appendChild(box);
+
+      const cancelEvents: string[] = [];
+      window.addEventListener('toolcancel', (e) => {
+        cancelEvents.push((e as CustomEvent<{ toolName: string }>).detail.toolName);
+      });
+
+      const mod = await import('/dist/auto-webmcp.esm.js');
+      await mod.autoWebMCP();
+
+      const tools = (window as unknown as Record<string, unknown>)['__registeredTools'] as Array<{
+        name: string;
+        title?: string;
+      }>;
+      const executors = (window as unknown as Record<string, unknown>)['__executeHandlers'] as Record<
+        string,
+        (p: Record<string, unknown>, opts?: { signal?: AbortSignal }) => Promise<{ content: Array<{ text: string }> }>
+      >;
+      const orphan = tools.find((t) => t.name === 'subscribe');
+      const exec = executors['subscribe']!;
+      const ac = new AbortController();
+      ac.abort();
+      const cancelled = await exec({ subscriber_email: 'x@y.com' }, { signal: ac.signal });
+      const normal = await exec({ subscriber_email: 'x@y.com' });
+      return {
+        title: orphan?.title,
+        cancelledStructured: JSON.parse(cancelled.content[1]!.text),
+        normalStructured: JSON.parse(normal.content[1]!.text),
+        cancelEvents,
+      };
+    });
+
+    expect(res.title).toBe('Quick Subscribe');
+    expect(res.cancelledStructured.status).toBe('cancelled');
+    expect(res.cancelEvents).toContain('subscribe');
+    expect(res.normalStructured.status).toBe('awaiting_user_action');
+    expect(res.normalStructured.filled_fields).toEqual({ subscriber_email: 'x@y.com' });
+  });
+});
