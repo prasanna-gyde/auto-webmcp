@@ -39,7 +39,7 @@ await autoWebMCP();
 1. Scans the page for all `<form>` elements (on load + dynamically via `MutationObserver`)
 2. Also discovers inputs **outside** `<form>` tags (orphan input groups) and inputs inside **Web Component shadow roots**
 3. Infers a meaningful **tool name**, **description**, and **JSON Schema** from the form's DOM
-4. Registers each form as a WebMCP tool via `document.modelContext.registerTool()` (falls back to `navigator.modelContext` on older Chrome builds)
+4. Registers each form as a WebMCP tool via `window.toolManager` (W3C PR #416) or `document.modelContext.registerTool()` (falling back to `navigator.modelContext` on older Chrome builds), and signals async readiness via `waitForToolsUntil()` when supported
 5. Intercepts submissions to return structured results back to the agent
 6. Degrades silently in browsers without WebMCP
 
@@ -58,7 +58,7 @@ await autoWebMCP({
   autoSubmit: false,
 
   // Handling for forms already using native declarative WebMCP attributes:
-  // 'skip' (default), 'augment' (currently same as skip), or 'force'
+  // 'skip' (default), 'augment' (attach SubmitEvent.respondWith sanitization + debug warnings), or 'force'
   declarativeMode: 'skip',
 
   // Parameter binding behavior for execute payload keys
@@ -198,8 +198,9 @@ auto-webmcp automatically infers [WebMCP ToolAnnotations](https://webmachinelear
 |---|---|
 | `readOnlyHint` | Form method is `GET`, or submit button says "Search", "Find", etc. (never when card fields are present) |
 | `consequentialHint` | Submit button says "Pay", "Buy", "Place order", "Book", "Transfer", etc., the form has card fields (`autocomplete="cc-*"`), or the form is destructive |
+| `untrustedContentHint` | Form handles user-generated content (comments, reviews, replies, feedback, forum posts, tickets) |
 
-`readOnlyHint` and `consequentialHint` are the WebMCP spec annotations. Browsers and agents can use `consequentialHint` to ask the user for confirmation before a high-stakes action.
+`readOnlyHint`, `consequentialHint`, and `untrustedContentHint` are the WebMCP spec annotations. Browsers and agents use `consequentialHint` to ask the user for confirmation before a high-stakes action, and `untrustedContentHint` to guard against indirect prompt injection.
 
 auto-webmcp also emits the MCP hints `destructiveHint`, `idempotentHint` and `openWorldHint` for MCP bridges. WebMCP browsers ignore them.
 
@@ -209,6 +210,7 @@ Override any annotation with data attributes:
 <form
   data-webmcp-consequential="true"
   data-webmcp-destructive="true"
+  data-webmcp-untrusted="false"
 >
   <!-- delete account form -->
 </form>
@@ -237,8 +239,8 @@ autoWebMCP({ packs: [india, unitedStates] });
 
 ```html
 <!-- Script tag: load packs before the core bundle -->
-<script src="https://unpkg.com/auto-webmcp@0.7.0/dist/packs/in.iife.js"></script>
-<script src="https://unpkg.com/auto-webmcp@0.7.0/dist/auto-webmcp.iife.js"></script>
+<script src="https://unpkg.com/auto-webmcp@0.8.0/dist/packs/in.iife.js"></script>
+<script src="https://unpkg.com/auto-webmcp@0.8.0/dist/auto-webmcp.iife.js"></script>
 ```
 
 | Pack | Redacted (masked in results) | Formatted (pattern + hint, checksum warnings) |
@@ -290,7 +292,7 @@ razorpay({
 
 `start_*` results report `submitted`, `dismissed`, `failed` (only after the user closes Checkout without a successful retry), `awaiting_user_action` or `cancelled`. Treat `submitted` as pending: confirm the payment from your server's webhook-updated state, never from the browser callback.
 
-Script tag: `<script src="https://unpkg.com/auto-webmcp@0.7.0/dist/adapters/razorpay.iife.js"></script>` exposes `AutoWebMCPRazorpay.razorpay(...)`.
+Script tag: `<script src="https://unpkg.com/auto-webmcp@0.8.0/dist/adapters/razorpay.iife.js"></script>` exposes `AutoWebMCPRazorpay.razorpay(...)`.
 
 ---
 
@@ -360,14 +362,14 @@ window.addEventListener('form:unregistered', (e) => {
   console.log('Removed:', e.detail.toolName);
 });
 
-// WebMCP spec events
-window.addEventListener('toolactivated', (e) => {
+// WebMCP spec events (dispatched on document.modelContext / window.toolManager and mirrored on window)
+document.modelContext?.addEventListener('toolactivated', (e) => {
   // Agent has filled the form fields, waiting for submit
-  console.log('Agent activated:', e.detail.toolName);
+  console.log('Agent activated:', e.toolName ?? e.detail?.toolName);
 });
-window.addEventListener('toolcancel', (e) => {
+document.modelContext?.addEventListener('toolcancel', (e) => {
   // User reset the form or agent cancelled
-  console.log('Cancelled:', e.detail.toolName);
+  console.log('Cancelled:', e.toolName ?? e.detail?.toolName);
 });
 ```
 
@@ -399,9 +401,9 @@ npm test               # Playwright integration tests (Chromium)
 
 ## Browser support
 
-- Chrome 149+ via the [WebMCP origin trial](https://developer.chrome.com/blog/ai-webmcp-origin-trial), or locally with `chrome://flags/#enable-webmcp-testing`
+- Chrome 149+ via the [WebMCP origin trial](https://developer.chrome.com/blog/ai-webmcp-origin-trial) (extended through Chrome 166), or locally with `chrome://flags/#enable-webmcp-testing`
 - Edge 150+ via origin trial
-- Older Chrome builds that expose `navigator.modelContext` are still supported
+- Supports `window.toolManager` (W3C PR #416), `document.modelContext`, and legacy `navigator.modelContext`
 - All other browsers: the library loads, analyzes forms, and silently no-ops (progressive enhancement)
 
 Tools are unregistered by aborting the `AbortSignal` passed to `registerTool()`, per the current spec. Execute handlers honour the agent's `signal` and resolve with `status: "cancelled"` when aborted.

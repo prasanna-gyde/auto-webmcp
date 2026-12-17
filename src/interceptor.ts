@@ -10,6 +10,7 @@
 import { ResolvedConfig } from './config.js';
 import { debugLog } from './log.js';
 import { SensitivePolicy, sanitizeValues } from './sensitive.js';
+import { dispatchModelContextEvent } from './registry.js';
 import type { ToolMetadata } from './analyzer.js';
 
 // ---------------------------------------------------------------------------
@@ -83,7 +84,7 @@ interface ExecuteOptionsLike {
 }
 
 function cancelledResult(toolName: string, reason: string): ExecuteResult {
-  window.dispatchEvent(new CustomEvent('toolcancel', { detail: { toolName } }));
+  dispatchModelContextEvent('toolcancel', toolName);
   const structured: StructuredExecuteData = {
     status: 'cancelled',
     filled_fields: {},
@@ -423,8 +424,8 @@ export function buildExecuteHandler(
     const missingNow = getMissingRequired(metadata, resolvedParams);
     if (missingNow.length > 0) pendingWarnings.set(form, missingNow);
 
-    // Dispatch toolactivated event per spec
-    window.dispatchEvent(new CustomEvent('toolactivated', { detail: { toolName } }));
+    // Dispatch toolactivated event per spec (on document.modelContext / toolManager + window)
+    dispatchModelContextEvent('toolactivated', toolName);
 
     return new Promise<ExecuteResult>((resolve, reject) => {
       const timeoutMs = config.execution.timeoutMs;
@@ -662,7 +663,51 @@ function attachSubmitInterceptor(form: HTMLFormElement, toolName: string): void 
   form.addEventListener('reset', () => {
     lastFilledSnapshot.delete(form);
     preFillValues.delete(form);
-    window.dispatchEvent(new CustomEvent('toolcancel', { detail: { toolName } }));
+    dispatchModelContextEvent('toolcancel', toolName);
+  });
+}
+
+/**
+ * Attach SubmitEvent.agentInvoked + respondWith() augmentation to a native
+ * declarative WebMCP form (used when declarativeMode === 'augment').
+ * Ensures sensitive/hidden values are stripped or redacted before returning
+ * structured results to the browser agent, without overriding site handlers
+ * that already call e.preventDefault().
+ */
+export function attachDeclarativeAugmentation(
+  form: HTMLFormElement,
+  metadata: ToolMetadata,
+): void {
+  const exposed = new Set(Object.keys(metadata.inputSchema.properties));
+  agentPolicies.set(form, {
+    exposed,
+    ...(metadata.sensitive && { policy: metadata.sensitive }),
+  });
+
+  if ((form as unknown as Record<string, unknown>)['__awmcp_declarative_augmented']) return;
+  (form as unknown as Record<string, unknown>)['__awmcp_declarative_augmented'] = true;
+
+  form.addEventListener('submit', (e: SubmitEvent) => {
+    if (!e.agentInvoked || typeof e.respondWith !== 'function') return;
+    if (e.defaultPrevented) return;
+
+    const sanitized = captureCurrentValues(form);
+    const structured: StructuredExecuteData = {
+      status: 'success',
+      filled_fields: sanitized,
+      skipped_fields: [],
+      missing_required: [],
+      warnings: [],
+      ...requiresUserField(form),
+    };
+    const result: ExecuteResult = {
+      content: [
+        { type: 'text', text: `Form submitted successfully. Fields: ${JSON.stringify(sanitized)}` },
+        { type: 'text', text: JSON.stringify(structured) },
+      ],
+    };
+    e.preventDefault();
+    e.respondWith(Promise.resolve(result));
   });
 }
 

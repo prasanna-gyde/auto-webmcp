@@ -1,5 +1,7 @@
 /**
- * registry.ts: Wrapper around the WebMCP Imperative API (document.modelContext)
+ * registry.ts: Wrapper around the WebMCP Imperative API
+ * Supports window.toolManager (W3C PR #416), document.modelContext (Chrome Origin Trial),
+ * and legacy navigator.modelContext.
  */
 
 import { ToolMetadata, ToolAnnotations } from './analyzer.js';
@@ -12,8 +14,25 @@ export interface WebMCPTool {
   name: string;
   description: string;
   inputSchema: object;
+  outputSchema?: object;
   title?: string;
   annotations?: ToolAnnotations;
+  execute: ExecuteFn;
+}
+
+/**
+ * Tool shape for window.toolManager (W3C PR #416): semantic metadata is grouped
+ * under naturalLanguageProperties so the browser knows to expose it to AI agents.
+ */
+export interface ToolManagerTool {
+  name: string;
+  title?: string;
+  naturalLanguageProperties: {
+    description: string;
+    inputSchema: object;
+    outputSchema?: object;
+    annotations?: ToolAnnotations;
+  };
   execute: ExecuteFn;
 }
 
@@ -28,17 +47,28 @@ interface ModelContextRegisterOptions {
 }
 
 /**
- * The subset of the WebMCP ModelContext interface this library relies on.
- * Current spec: document.modelContext, unregister by aborting the signal.
+ * The subset of the WebMCP ModelContext / ToolManager interface this library relies on.
+ * New spec (PR #416): window.toolManager with naturalLanguageProperties and waitForToolsUntil.
+ * Origin Trial spec: document.modelContext, unregister by aborting the signal.
  * Legacy Chrome builds: navigator.modelContext with unregisterTool(name).
  */
 export interface ModelContextLike {
-  registerTool(tool: WebMCPTool, options?: ModelContextRegisterOptions): Promise<void> | void;
+  registerTool(
+    tool: WebMCPTool | ToolManagerTool,
+    options?: ModelContextRegisterOptions,
+  ): Promise<void> | void;
+  /** Chrome 160+ / PR #373: tell agents to wait for async registration to settle. */
+  waitForToolsUntil?(promise: Promise<unknown>): void;
   /** Legacy only. Removed from the spec in favour of AbortSignal. */
   unregisterTool?(name: string): Promise<void> | void;
+  /** EventTarget methods when the context supports toolactivated / toolcancel events. */
+  dispatchEvent?(event: Event): boolean;
 }
 
 declare global {
+  interface Window {
+    toolManager?: ModelContextLike | null;
+  }
   interface Document {
     modelContext?: ModelContextLike | null;
   }
@@ -51,24 +81,101 @@ declare global {
 // Registry
 // ---------------------------------------------------------------------------
 
-/** Tracks registered tools: form element → tool name */
+/** Tracks registered tools: form element -> tool name */
 const registeredTools = new Map<HTMLFormElement, string>();
 /** Tracks abort controllers for registrations, enabling signal-based unregister */
 const registrationControllers = new Map<HTMLFormElement, AbortController>();
 
-/**
- * Resolve the active ModelContext. Prefers the spec location (document.modelContext)
- * and falls back to navigator.modelContext for older Chrome builds and polyfills.
- */
-export function getModelContext(): ModelContextLike | null {
-  if (typeof document !== 'undefined' && document.modelContext) return document.modelContext;
-  if (typeof navigator !== 'undefined' && navigator.modelContext) return navigator.modelContext;
+type BackendKind = 'toolManager' | 'modelContext';
+
+function resolveBackend(): { ctx: ModelContextLike; kind: BackendKind } | null {
+  if (typeof window !== 'undefined' && window.toolManager) {
+    return { ctx: window.toolManager, kind: 'toolManager' };
+  }
+  if (typeof document !== 'undefined' && document.modelContext) {
+    return { ctx: document.modelContext, kind: 'modelContext' };
+  }
+  if (typeof navigator !== 'undefined' && navigator.modelContext) {
+    return { ctx: navigator.modelContext, kind: 'modelContext' };
+  }
   return null;
 }
 
-/** True if the browser exposes a WebMCP ModelContext */
+/**
+ * Resolve the active WebMCP registration context.
+ * Prefers window.toolManager (W3C PR #416), then document.modelContext (Chrome Origin Trial),
+ * and falls back to navigator.modelContext for older Chrome builds and polyfills.
+ */
+export function getModelContext(): ModelContextLike | null {
+  return resolveBackend()?.ctx ?? null;
+}
+
+/** True if the browser exposes a WebMCP ToolManager or ModelContext */
 export function isWebMCPSupported(): boolean {
-  return getModelContext() !== null;
+  return resolveBackend() !== null;
+}
+
+/**
+ * Signal to the browser that tools are being registered asynchronously (Chrome 160+).
+ * Safe no-op on browsers that do not implement waitForToolsUntil().
+ */
+export function waitForToolsUntil(promise: Promise<unknown>): void {
+  const ctx = getModelContext();
+  if (!ctx || typeof ctx.waitForToolsUntil !== 'function') return;
+  try {
+    // Attach a no-op rejection handler so a failed scan never causes an unhandled rejection.
+    ctx.waitForToolsUntil(promise.catch(() => undefined));
+  } catch {
+    // Best-effort
+  }
+}
+
+/**
+ * Dispatch a WebMCP lifecycle event ('toolactivated' or 'toolcancel').
+ * Per updated Chrome WebMCP docs, dispatches on document.modelContext / window.toolManager
+ * when it is an EventTarget, and also dispatches on window for backward compatibility.
+ * Sets both `event.toolName` (spec) and `event.detail.toolName` (legacy).
+ */
+export function dispatchModelContextEvent(
+  type: 'toolactivated' | 'toolcancel',
+  toolName: string,
+): void {
+  const makeEvent = (): CustomEvent<{ toolName: string }> => {
+    const ev = new CustomEvent(type, { detail: { toolName } });
+    Object.defineProperty(ev, 'toolName', { value: toolName, enumerable: true });
+    return ev;
+  };
+
+  const ctx = getModelContext();
+  if (ctx && typeof ctx.dispatchEvent === 'function') {
+    try {
+      ctx.dispatchEvent(makeEvent());
+    } catch {
+      // Ignore if context is a non-EventTarget mock
+    }
+  }
+
+  if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
+    window.dispatchEvent(makeEvent());
+  }
+}
+
+function toToolManagerPayload(toolDef: WebMCPTool): ToolManagerTool {
+  const naturalLanguageProperties: ToolManagerTool['naturalLanguageProperties'] = {
+    description: toolDef.description,
+    inputSchema: toolDef.inputSchema,
+  };
+  if (toolDef.outputSchema) naturalLanguageProperties.outputSchema = toolDef.outputSchema;
+  if (toolDef.annotations && Object.keys(toolDef.annotations).length > 0) {
+    naturalLanguageProperties.annotations = toolDef.annotations;
+  }
+  const payload: ToolManagerTool = {
+    name: toolDef.name,
+    naturalLanguageProperties,
+    execute: toolDef.execute,
+  };
+  if (toolDef.title) payload.title = toolDef.title;
+  return payload;
 }
 
 /**
@@ -79,12 +186,16 @@ export async function registerToolDefinition(
   toolDef: WebMCPTool,
   debug = false,
 ): Promise<AbortController | null> {
-  const ctx = getModelContext();
-  if (!ctx) return null;
+  const backend = resolveBackend();
+  if (!backend) return null;
+  const { ctx, kind } = backend;
+
+  const payload: WebMCPTool | ToolManagerTool =
+    kind === 'toolManager' ? toToolManagerPayload(toolDef) : toolDef;
 
   const controller = new AbortController();
   try {
-    await ctx.registerTool(toolDef, { signal: controller.signal });
+    await ctx.registerTool(payload, { signal: controller.signal });
     return controller;
   } catch (err) {
     // Legacy Chrome could hold a stale registration from a previous page load.
@@ -92,7 +203,7 @@ export async function registerToolDefinition(
     if (isDuplicateNameError(err) && typeof ctx.unregisterTool === 'function') {
       try {
         await ctx.unregisterTool(toolDef.name);
-        await ctx.registerTool(toolDef, { signal: controller.signal });
+        await ctx.registerTool(payload, { signal: controller.signal });
         return controller;
       } catch (retryErr) {
         err = retryErr;
@@ -129,6 +240,25 @@ function warnRegistrationError(name: string, err: unknown): void {
   console.warn(`[auto-webmcp] registerTool("${name}") failed: ${String(err)}.${hint}`);
 }
 
+/** Output schema for form tool results (emitted on window.toolManager via naturalLanguageProperties). */
+const FORM_OUTPUT_SCHEMA = {
+  type: 'object',
+  properties: {
+    content: {
+      type: 'array',
+      items: {
+        type: 'object',
+        properties: {
+          type: { type: 'string', const: 'text' },
+          text: { type: 'string' },
+        },
+        required: ['type', 'text'],
+      },
+    },
+  },
+  required: ['content'],
+};
+
 /**
  * Register a form as a WebMCP tool.
  * Silently no-ops if WebMCP is not supported.
@@ -139,7 +269,8 @@ export async function registerFormTool(
   execute: ExecuteFn,
   debug = false,
 ): Promise<void> {
-  if (!isWebMCPSupported()) return;
+  const backend = resolveBackend();
+  if (!backend) return;
 
   // Unregister any previously-registered tool for this same form element
   if (registeredTools.has(form)) {
@@ -152,6 +283,7 @@ export async function registerFormTool(
     inputSchema: metadata.inputSchema,
     execute,
   };
+  if (backend.kind === 'toolManager') toolDef.outputSchema = FORM_OUTPUT_SCHEMA;
   if (metadata.title) toolDef.title = metadata.title;
   if (metadata.annotations && Object.keys(metadata.annotations).length > 0) {
     toolDef.annotations = metadata.annotations;

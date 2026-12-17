@@ -6,6 +6,20 @@ This project uses [Semantic Versioning](https://semver.org/).
 
 ---
 
+## [0.8.0] - 2026-12-17
+
+### New Features
+- Dual WebMCP registration surface: prefers `window.toolManager` (W3C PR #416, packaging `description`, `inputSchema`, `outputSchema`, and `annotations` under `naturalLanguageProperties`), with seamless fallback to `document.modelContext` (Chrome Origin Trial) and legacy `navigator.modelContext`.
+- Async readiness via `waitForToolsUntil()` (Chrome 160+) on initial discovery and SPA route changes (`pushState`, `replaceState`, `popstate`, `hashchange`).
+- `untrustedContentHint` annotation: auto-inferred for user-generated content forms (comments, reviews, replies, feedback, forum/discussion posts, tickets) and overridable with `data-webmcp-untrusted="true|false"`.
+- Implemented `declarativeMode: 'augment'`: keeps Chrome's native declarative registration for forms with `toolname`, attaches `SubmitEvent.agentInvoked` + `respondWith()` sanitization/redaction so hidden and sensitive fields never leak, and emits debug compliance warnings.
+- Debug compliance warnings for deprecated `toolparamtitle` (removed in Chrome 148), `toolautosubmit` paired with `consequentialHint`, and sensitive fields exposed on native declarative forms.
+
+### Changed
+- Lifecycle events (`toolactivated`, `toolcancel`) are now dispatched on `document.modelContext` / `window.toolManager` (when it is an `EventTarget`) with `event.toolName` per updated Chrome WebMCP docs, while continuing to dispatch on `window` with `event.detail.toolName` for backward compatibility.
+- Orphan-input tools now match form tools: include `title`, honour `AbortSignal` (`status: "cancelled"` and `toolcancel`), and return the two-item structured `ExecuteResult` with `requires_user`.
+- Renewed the `autowebmcp.dev` Chrome WebMCP Origin Trial token across all 12 site pages (valid through 2027-05-25).
+
 ## [0.7.0] - 2026-09-23
 
 ### New Features

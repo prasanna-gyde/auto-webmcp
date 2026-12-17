@@ -637,6 +637,7 @@ var READONLY_BUTTON_PATTERNS = /^(search|find|look|filter|browse|view|show|check
 var DESTRUCTIVE_BUTTON_PATTERNS = /^(delete|remove|cancel|terminate|destroy|purge|revoke|unsubscribe|deactivate)\b/i;
 var DESTRUCTIVE_URL_PATTERNS = /\/(delete|remove|cancel|destroy)\b/i;
 var CONSEQUENTIAL_BUTTON_PATTERNS = /^(pay|buy|purchase|place\s+(an\s+)?order|check\s?out|complete\s+(order|purchase|payment)|confirm\s+(order|purchase|payment|booking)|book|reserve|transfer|send\s+money|donate|withdraw)\b/i;
+var UNTRUSTED_CONTENT_PATTERNS = /\b(comment|comments|review|reviews|reply|replies|feedback|forum|discussion|testimonial|ticket|issue|post\s+comment|post\s+reply|leave\s+a\s+review|add\s+comment)\b/i;
 var PAYMENT_FIELD_SELECTOR = 'input[autocomplete^="cc-"], input[autocomplete*=" cc-"]';
 function isConsequential(submitText, destructive, root) {
   if (destructive)
@@ -644,6 +645,26 @@ function isConsequential(submitText, destructive, root) {
   if (submitText && CONSEQUENTIAL_BUTTON_PATTERNS.test(submitText.trim()))
     return true;
   return !!root?.querySelector(PAYMENT_FIELD_SELECTOR);
+}
+function hasUntrustedContentSignals(submitText, actionUrl, root) {
+  if (submitText && UNTRUSTED_CONTENT_PATTERNS.test(submitText))
+    return true;
+  if (actionUrl && UNTRUSTED_CONTENT_PATTERNS.test(actionUrl))
+    return true;
+  if (!root)
+    return false;
+  const textareas = root.querySelectorAll('textarea, [contenteditable="true"], [role="textbox"]');
+  for (const el of Array.from(textareas)) {
+    const signals = [
+      el.getAttribute("name"),
+      el.id,
+      el.getAttribute("placeholder"),
+      el.getAttribute("aria-label")
+    ].filter(Boolean).join(" ");
+    if (signals && UNTRUSTED_CONTENT_PATTERNS.test(signals))
+      return true;
+  }
+  return false;
 }
 function inferAnnotations(form) {
   const annotations = {};
@@ -663,23 +684,30 @@ function inferAnnotations(form) {
   if (form.dataset["webmcpConsequential"] !== void 0) {
     annotations.consequentialHint = form.dataset["webmcpConsequential"] !== "false";
   }
+  if (form.dataset["webmcpUntrusted"] !== void 0) {
+    annotations.untrustedContentHint = form.dataset["webmcpUntrusted"] !== "false";
+  }
+  const submitText = getSubmitButtonText(form);
   if (annotations.readOnlyHint === void 0) {
     const isGet = form.method.toLowerCase() === "get";
-    const submitText = getSubmitButtonText(form);
     const isReadLabel = submitText ? READONLY_BUTTON_PATTERNS.test(submitText.trim()) : false;
     if ((isGet || isReadLabel) && !hasPaymentFields)
       annotations.readOnlyHint = true;
   }
   if (annotations.destructiveHint === void 0) {
-    const submitText = getSubmitButtonText(form);
     const isDestructiveLabel = submitText ? DESTRUCTIVE_BUTTON_PATTERNS.test(submitText.trim()) : false;
     const isDestructiveUrl = form.action ? DESTRUCTIVE_URL_PATTERNS.test(form.action) : false;
     if (isDestructiveLabel || isDestructiveUrl)
       annotations.destructiveHint = true;
   }
   if (annotations.consequentialHint === void 0 && annotations.readOnlyHint !== true) {
-    if (isConsequential(getSubmitButtonText(form), annotations.destructiveHint === true, form)) {
+    if (isConsequential(submitText, annotations.destructiveHint === true, form)) {
       annotations.consequentialHint = true;
+    }
+  }
+  if (annotations.untrustedContentHint === void 0) {
+    if (hasUntrustedContentSignals(submitText, form.action || "", form)) {
+      annotations.untrustedContentHint = true;
     }
   }
   if (annotations.idempotentHint === void 0) {
@@ -690,7 +718,7 @@ function inferAnnotations(form) {
   if (annotations.openWorldHint === void 0) {
     annotations.openWorldHint = annotations.readOnlyHint !== true;
   }
-  const hasNonDefault = annotations.readOnlyHint === true || annotations.consequentialHint === true || annotations.destructiveHint === true || annotations.idempotentHint === true || annotations.openWorldHint === false;
+  const hasNonDefault = annotations.readOnlyHint === true || annotations.consequentialHint === true || annotations.untrustedContentHint === true || form.dataset["webmcpUntrusted"] !== void 0 || annotations.destructiveHint === true || annotations.idempotentHint === true || annotations.openWorldHint === false;
   return hasNonDefault ? annotations : {};
 }
 function extractDefaultValue(control) {
@@ -1148,14 +1176,23 @@ function analyzeOrphanInputGroup(container, inputs, submitBtn, packs = []) {
   const name = inferOrphanToolName(container, submitBtn);
   const ctx = { packs, policy: createPolicy() };
   const { schema: inputSchema, fieldElements } = buildSchemaFromInputs(inputs, ctx);
-  const annotations = inferOrphanAnnotations(submitBtn);
+  const annotations = inferOrphanAnnotations(container, submitBtn);
   applySensitiveAnnotations(annotations, ctx.policy);
   const description = withRequiresUser(inferOrphanToolDescription(container), ctx.policy);
-  return { name, description, inputSchema, annotations, fieldElements, sensitive: ctx.policy };
+  const title = inferOrphanToolTitle(container, submitBtn);
+  return { name, ...title && { title }, description, inputSchema, annotations, fieldElements, sensitive: ctx.policy };
 }
-function inferOrphanAnnotations(submitBtn) {
+function inferOrphanToolTitle(container, submitBtn) {
+  const submitText = submitBtn instanceof HTMLInputElement ? submitBtn.value.trim() : submitBtn?.textContent?.trim() ?? "";
+  const raw = (container instanceof HTMLElement ? container.dataset["webmcpToolTitle"] : "") || getNearestHeadingTextFrom(container) || submitText;
+  return raw.replace(/\s+/g, " ").trim().slice(0, 60);
+}
+function inferOrphanAnnotations(container, submitBtn) {
   const annotations = {};
   const submitText = submitBtn instanceof HTMLInputElement ? submitBtn.value.trim() : submitBtn?.textContent?.trim() ?? "";
+  if (container instanceof HTMLElement && container.dataset["webmcpUntrusted"] !== void 0) {
+    annotations.untrustedContentHint = container.dataset["webmcpUntrusted"] !== "false";
+  }
   if (READONLY_BUTTON_PATTERNS.test(submitText)) {
     annotations.readOnlyHint = true;
     annotations.idempotentHint = true;
@@ -1163,13 +1200,16 @@ function inferOrphanAnnotations(submitBtn) {
   if (DESTRUCTIVE_BUTTON_PATTERNS.test(submitText)) {
     annotations.destructiveHint = true;
   }
-  if (annotations.readOnlyHint !== true && isConsequential(submitText, annotations.destructiveHint === true, null)) {
+  if (annotations.readOnlyHint !== true && isConsequential(submitText, annotations.destructiveHint === true, container)) {
     annotations.consequentialHint = true;
+  }
+  if (annotations.untrustedContentHint === void 0 && hasUntrustedContentSignals(submitText, "", container)) {
+    annotations.untrustedContentHint = true;
   }
   if (annotations.readOnlyHint !== true) {
     annotations.openWorldHint = true;
   }
-  const hasNonDefault = annotations.readOnlyHint === true || annotations.consequentialHint === true || annotations.destructiveHint === true || annotations.idempotentHint === true || annotations.openWorldHint === false;
+  const hasNonDefault = annotations.readOnlyHint === true || annotations.consequentialHint === true || annotations.untrustedContentHint === true || annotations.destructiveHint === true || annotations.idempotentHint === true || annotations.openWorldHint === false;
   return hasNonDefault ? annotations : {};
 }
 function inferOrphanToolName(container, submitBtn) {
@@ -1300,29 +1340,84 @@ function buildSchemaFromInputs(inputs, ctx) {
 // src/registry.ts
 var registeredTools = /* @__PURE__ */ new Map();
 var registrationControllers = /* @__PURE__ */ new Map();
-function getModelContext() {
-  if (typeof document !== "undefined" && document.modelContext)
-    return document.modelContext;
-  if (typeof navigator !== "undefined" && navigator.modelContext)
-    return navigator.modelContext;
+function resolveBackend() {
+  if (typeof window !== "undefined" && window.toolManager) {
+    return { ctx: window.toolManager, kind: "toolManager" };
+  }
+  if (typeof document !== "undefined" && document.modelContext) {
+    return { ctx: document.modelContext, kind: "modelContext" };
+  }
+  if (typeof navigator !== "undefined" && navigator.modelContext) {
+    return { ctx: navigator.modelContext, kind: "modelContext" };
+  }
   return null;
 }
+function getModelContext() {
+  return resolveBackend()?.ctx ?? null;
+}
 function isWebMCPSupported() {
-  return getModelContext() !== null;
+  return resolveBackend() !== null;
+}
+function waitForToolsUntil(promise) {
+  const ctx = getModelContext();
+  if (!ctx || typeof ctx.waitForToolsUntil !== "function")
+    return;
+  try {
+    ctx.waitForToolsUntil(promise.catch(() => void 0));
+  } catch {
+  }
+}
+function dispatchModelContextEvent(type, toolName) {
+  const makeEvent = () => {
+    const ev = new CustomEvent(type, { detail: { toolName } });
+    Object.defineProperty(ev, "toolName", { value: toolName, enumerable: true });
+    return ev;
+  };
+  const ctx = getModelContext();
+  if (ctx && typeof ctx.dispatchEvent === "function") {
+    try {
+      ctx.dispatchEvent(makeEvent());
+    } catch {
+    }
+  }
+  if (typeof window !== "undefined" && typeof window.dispatchEvent === "function") {
+    window.dispatchEvent(makeEvent());
+  }
+}
+function toToolManagerPayload(toolDef) {
+  const naturalLanguageProperties = {
+    description: toolDef.description,
+    inputSchema: toolDef.inputSchema
+  };
+  if (toolDef.outputSchema)
+    naturalLanguageProperties.outputSchema = toolDef.outputSchema;
+  if (toolDef.annotations && Object.keys(toolDef.annotations).length > 0) {
+    naturalLanguageProperties.annotations = toolDef.annotations;
+  }
+  const payload = {
+    name: toolDef.name,
+    naturalLanguageProperties,
+    execute: toolDef.execute
+  };
+  if (toolDef.title)
+    payload.title = toolDef.title;
+  return payload;
 }
 async function registerToolDefinition(toolDef, debug = false) {
-  const ctx = getModelContext();
-  if (!ctx)
+  const backend = resolveBackend();
+  if (!backend)
     return null;
+  const { ctx, kind } = backend;
+  const payload = kind === "toolManager" ? toToolManagerPayload(toolDef) : toolDef;
   const controller = new AbortController();
   try {
-    await ctx.registerTool(toolDef, { signal: controller.signal });
+    await ctx.registerTool(payload, { signal: controller.signal });
     return controller;
   } catch (err) {
     if (isDuplicateNameError(err) && typeof ctx.unregisterTool === "function") {
       try {
         await ctx.unregisterTool(toolDef.name);
-        await ctx.registerTool(toolDef, { signal: controller.signal });
+        await ctx.registerTool(payload, { signal: controller.signal });
         return controller;
       } catch (retryErr) {
         err = retryErr;
@@ -1348,8 +1443,26 @@ function warnRegistrationError(name, err) {
   const hint = kind === "NotAllowedError" ? ' The "tools" Permissions Policy blocks this document (cross-origin iframes need allow="tools").' : kind === "SecurityError" ? " WebMCP requires an origin-keyed agent cluster (is document.domain set?)." : kind === "InvalidStateError" ? " Check for a duplicate name, an invalid name (allowed: A-Z a-z 0-9 _ - .), or an empty description." : "";
   console.warn(`[auto-webmcp] registerTool("${name}") failed: ${String(err)}.${hint}`);
 }
+var FORM_OUTPUT_SCHEMA = {
+  type: "object",
+  properties: {
+    content: {
+      type: "array",
+      items: {
+        type: "object",
+        properties: {
+          type: { type: "string", const: "text" },
+          text: { type: "string" }
+        },
+        required: ["type", "text"]
+      }
+    }
+  },
+  required: ["content"]
+};
 async function registerFormTool(form, metadata, execute, debug = false) {
-  if (!isWebMCPSupported())
+  const backend = resolveBackend();
+  if (!backend)
     return;
   if (registeredTools.has(form)) {
     await unregisterFormTool(form);
@@ -1360,6 +1473,8 @@ async function registerFormTool(form, metadata, execute, debug = false) {
     inputSchema: metadata.inputSchema,
     execute
   };
+  if (backend.kind === "toolManager")
+    toolDef.outputSchema = FORM_OUTPUT_SCHEMA;
   if (metadata.title)
     toolDef.title = metadata.title;
   if (metadata.annotations && Object.keys(metadata.annotations).length > 0) {
@@ -1391,7 +1506,7 @@ async function unregisterAll() {
 
 // src/interceptor.ts
 function cancelledResult(toolName, reason) {
-  window.dispatchEvent(new CustomEvent("toolcancel", { detail: { toolName } }));
+  dispatchModelContextEvent("toolcancel", toolName);
   const structured = {
     status: "cancelled",
     filled_fields: {},
@@ -1627,7 +1742,7 @@ function buildExecuteHandler(form, config, toolName, metadata) {
     const missingNow = getMissingRequired(metadata, resolvedParams);
     if (missingNow.length > 0)
       pendingWarnings.set(form, missingNow);
-    window.dispatchEvent(new CustomEvent("toolactivated", { detail: { toolName } }));
+    dispatchModelContextEvent("toolactivated", toolName);
     return new Promise((resolve, reject) => {
       const timeoutMs = config.execution.timeoutMs;
       const timeoutId = setTimeout(() => {
@@ -1823,7 +1938,40 @@ function attachSubmitInterceptor(form, toolName) {
   form.addEventListener("reset", () => {
     lastFilledSnapshot.delete(form);
     preFillValues.delete(form);
-    window.dispatchEvent(new CustomEvent("toolcancel", { detail: { toolName } }));
+    dispatchModelContextEvent("toolcancel", toolName);
+  });
+}
+function attachDeclarativeAugmentation(form, metadata) {
+  const exposed = new Set(Object.keys(metadata.inputSchema.properties));
+  agentPolicies.set(form, {
+    exposed,
+    ...metadata.sensitive && { policy: metadata.sensitive }
+  });
+  if (form["__awmcp_declarative_augmented"])
+    return;
+  form["__awmcp_declarative_augmented"] = true;
+  form.addEventListener("submit", (e) => {
+    if (!e.agentInvoked || typeof e.respondWith !== "function")
+      return;
+    if (e.defaultPrevented)
+      return;
+    const sanitized = captureCurrentValues(form);
+    const structured = {
+      status: "success",
+      filled_fields: sanitized,
+      skipped_fields: [],
+      missing_required: [],
+      warnings: [],
+      ...requiresUserField(form)
+    };
+    const result = {
+      content: [
+        { type: "text", text: `Form submitted successfully. Fields: ${JSON.stringify(sanitized)}` },
+        { type: "text", text: JSON.stringify(structured) }
+      ]
+    };
+    e.preventDefault();
+    e.respondWith(Promise.resolve(result));
   });
 }
 function setReactValue(el, v) {
@@ -2473,7 +2621,20 @@ async function registerForm(form, config) {
     if (previousName) {
       await unregisterFormTool(form);
     }
-    if (config.debug) {
+    if (config.declarativeMode === "augment") {
+      const metadata2 = analyzeForm(form, void 0, getActivePacks(config.packs));
+      attachDeclarativeAugmentation(form, metadata2);
+      if (config.debug) {
+        warnFormCompliance(form, metadata2.name, metadata2.annotations);
+        if (metadata2.sensitive && metadata2.sensitive.blocked.length > 0) {
+          const labels = metadata2.sensitive.blocked.map((b) => b.label).join(", ");
+          console.warn(
+            `[auto-webmcp] Native declarative form "${metadata2.name}" contains sensitive fields (${labels}). Chrome's declarative engine does not auto-exclude them; consider Permissions-Policy: tools=() or removing toolname.`
+          );
+        }
+        debugLog(`[auto-webmcp] Augmented native declarative form: ${metadata2.name}`);
+      }
+    } else if (config.debug) {
       const mode = config.declarativeMode;
       debugLog(`[auto-webmcp] Skipping imperative registration for native declarative form (mode=${mode})`);
     }
@@ -2497,6 +2658,7 @@ async function registerForm(form, config) {
   metadata.name = resolvedName;
   if (config.debug) {
     warnToolQuality(metadata.name, metadata.description, metadata.inputSchema);
+    warnFormCompliance(form, metadata.name, metadata.annotations);
   }
   const execute = buildExecuteHandler(form, config, metadata.name, metadata);
   await registerFormTool(form, metadata, execute, config.debug);
@@ -2665,20 +2827,24 @@ function startObserver(config) {
   });
 }
 function listenForRouteChanges(config) {
-  window.addEventListener("hashchange", () => scanForms(config));
+  const rescan = () => {
+    const p = scanForms(config);
+    waitForToolsUntil(p);
+  };
+  window.addEventListener("hashchange", rescan);
   const original = {
     pushState: history.pushState.bind(history),
     replaceState: history.replaceState.bind(history)
   };
   history.pushState = function(...args) {
     original.pushState(...args);
-    scanForms(config);
+    rescan();
   };
   history.replaceState = function(...args) {
     original.replaceState(...args);
-    scanForms(config);
+    rescan();
   };
-  window.addEventListener("popstate", () => scanForms(config));
+  window.addEventListener("popstate", rescan);
 }
 async function scanForms(config) {
   const forms = Array.from(document.querySelectorAll("form"));
@@ -2883,36 +3049,75 @@ async function scanOrphanInputs(config) {
       continue;
     }
     const toolName = metadata.name;
-    const execute = async (params, _options) => {
+    const exposedKeys = new Set(Object.keys(schemaProps));
+    const blockedLabels = metadata.sensitive?.blocked.map((b) => b.label) ?? [];
+    const buildOrphanResult = (summary, status, filled, skipped = []) => {
+      const sanitized = sanitizeValues(filled, exposedKeys, metadata.sensitive);
+      const structured = {
+        status,
+        filled_fields: sanitized,
+        skipped_fields: skipped,
+        missing_required: [],
+        warnings: skipped.map((field) => ({
+          field,
+          type: "not_filled",
+          message: `"${field}" could not be filled (no matching option)`
+        })),
+        ...blockedLabels.length > 0 && { requires_user: blockedLabels }
+      };
+      return {
+        content: [
+          { type: "text", text: summary },
+          { type: "text", text: JSON.stringify(structured) }
+        ]
+      };
+    };
+    const execute = async (params, options) => {
+      const execOptions = options ?? void 0;
+      const signal = execOptions?.signal instanceof AbortSignal ? execOptions.signal : void 0;
+      if (signal?.aborted) {
+        dispatchModelContextEvent("toolcancel", toolName);
+        return buildOrphanResult(`Cancelled "${toolName}": aborted by the agent.`, "cancelled", {});
+      }
       debugLog(`[auto-webmcp] orphan execute: tool="${toolName}" params=`, params);
       debugLog(`[auto-webmcp] orphan execute: inputPairs=`, inputPairs.map((p) => p.key));
       const notFilled = [];
+      const filledValues = {};
       for (const { key, el } of inputPairs) {
+        if (signal?.aborted) {
+          dispatchModelContextEvent("toolcancel", toolName);
+          return buildOrphanResult(`Cancelled "${toolName}": aborted by the agent.`, "cancelled", filledValues, notFilled);
+        }
         if (params[key] !== void 0) {
           debugLog(`[auto-webmcp] orphan execute: filling key="${key}" value=`, params[key], "element=", el);
           if (el.getAttribute("role") === "combobox" && el.tagName.toLowerCase() === "input" && (el.getAttribute("aria-autocomplete") === "list" || el.getAttribute("aria-haspopup") === "listbox")) {
             const filled = await fillLookupInput(el, params[key]);
             if (!filled)
               notFilled.push(key);
+            else
+              filledValues[key] = params[key];
           } else if (el.getAttribute("role") === "combobox" && el.tagName.toLowerCase() === "button") {
             const filled = await fillComboboxButton(el, params[key]);
             if (!filled)
               notFilled.push(key);
+            else
+              filledValues[key] = params[key];
           } else {
             fillElement(el, params[key]);
+            filledValues[key] = params[key];
           }
           debugLog(`[auto-webmcp] orphan execute: after fill, element value=`, el.value);
         } else {
           debugLog(`[auto-webmcp] orphan execute: key="${key}" not in params, skipping`);
         }
       }
-      window.dispatchEvent(new CustomEvent("toolactivated", { detail: { toolName } }));
+      dispatchModelContextEvent("toolactivated", toolName);
       const shouldAutoSubmit = config.autoSubmit || !!submitBtn?.hasAttribute("toolautosubmit") || submitBtn instanceof HTMLElement && submitBtn.dataset["webmcpAutosubmit"] !== void 0 || container.hasAttribute("toolautosubmit") || container instanceof HTMLElement && container.dataset["webmcpAutosubmit"] !== void 0;
       if (!shouldAutoSubmit) {
         const issueText = notFilled.length > 0 ? ` Could not fill: ${notFilled.map((f) => `"${f}" (no matching option)`).join(", ")}.` : "";
         const readyText = notFilled.length > 0 ? `Fields partially filled.${issueText} Review in browser, then click Save.` : "Fields filled. Ready to submit.";
         debugLog(`[auto-webmcp] orphan execute: autoSubmit=false, returning without clicking submit`);
-        return { content: [{ type: "text", text: readyText }] };
+        return buildOrphanResult(readyText, "awaiting_user_action", filledValues, notFilled);
       }
       debugLog(`[auto-webmcp] orphan execute: resolving submit button (up to 2s)...`);
       let btn = null;
@@ -2954,11 +3159,25 @@ async function scanOrphanInputs(config) {
       }
       if (!btn) {
         console.warn(`[auto-webmcp] orphan execute: submit button still disabled after 2s`);
-        return { content: [{ type: "text", text: "Fields filled but the submit button is still disabled. The page may require additional input before submitting." }] };
+        return buildOrphanResult(
+          "Fields filled but the submit button is still disabled. The page may require additional input before submitting.",
+          "blocked_invalid",
+          filledValues,
+          notFilled
+        );
+      }
+      if (signal?.aborted) {
+        dispatchModelContextEvent("toolcancel", toolName);
+        return buildOrphanResult(`Cancelled "${toolName}": aborted by the agent.`, "cancelled", filledValues, notFilled);
       }
       debugLog(`[auto-webmcp] orphan execute: clicking submit button "${btn.textContent?.trim()}"`);
       btn.click();
-      return { content: [{ type: "text", text: "Fields filled and form submitted." }] };
+      return buildOrphanResult(
+        "Fields filled and form submitted.",
+        notFilled.length > 0 ? "partial" : "success",
+        filledValues,
+        notFilled
+      );
     };
     try {
       const toolDef = {
@@ -2967,6 +3186,8 @@ async function scanOrphanInputs(config) {
         inputSchema: metadata.inputSchema,
         execute
       };
+      if (metadata.title)
+        toolDef.title = metadata.title;
       if (metadata.annotations && Object.keys(metadata.annotations).length > 0) {
         toolDef.annotations = metadata.annotations;
       }
@@ -3010,18 +3231,35 @@ function warnToolQuality(name, description, schema) {
     console.warn(`[auto-webmcp] Tool "${name}" description contains negative instructions. Per spec best practices, prefer positive descriptions.`);
   }
 }
-async function startDiscovery(config) {
-  if (document.readyState === "loading") {
-    await new Promise(
-      (resolve) => document.addEventListener("DOMContentLoaded", () => resolve(), { once: true })
+function warnFormCompliance(form, toolName, annotations) {
+  if (form.querySelector("[toolparamtitle]")) {
+    console.warn(
+      `[auto-webmcp] Form "${toolName}" uses deprecated "toolparamtitle" (removed in Chrome 148). Use <label> or data-webmcp-title instead.`
     );
   }
-  registeredFormCount = 0;
-  registeredOrphanToolNames.clear();
-  startObserver(config);
-  listenForRouteChanges(config);
-  await scanForms(config);
-  await scanOrphanInputs(config);
+  const hasAutoSubmit = form.hasAttribute("toolautosubmit") || form.dataset["webmcpAutosubmit"] !== void 0;
+  if (hasAutoSubmit && annotations?.consequentialHint === true) {
+    console.warn(
+      `[auto-webmcp] Form "${toolName}" has toolautosubmit on a consequential action. Per Chrome WebMCP best practices, omit toolautosubmit so the user can review before submitting.`
+    );
+  }
+}
+async function startDiscovery(config) {
+  const discoveryPromise = (async () => {
+    if (document.readyState === "loading") {
+      await new Promise(
+        (resolve) => document.addEventListener("DOMContentLoaded", () => resolve(), { once: true })
+      );
+    }
+    registeredFormCount = 0;
+    registeredOrphanToolNames.clear();
+    startObserver(config);
+    listenForRouteChanges(config);
+    await scanForms(config);
+    await scanOrphanInputs(config);
+  })();
+  waitForToolsUntil(discoveryPromise);
+  await discoveryPromise;
 }
 function stopDiscovery() {
   observer?.disconnect();
